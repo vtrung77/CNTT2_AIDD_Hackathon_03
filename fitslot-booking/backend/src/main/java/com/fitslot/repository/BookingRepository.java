@@ -1,5 +1,6 @@
 package com.fitslot.repository;
 
+import com.fitslot.dto.MonthlyRow;
 import com.fitslot.model.Booking;
 import com.fitslot.model.BookingStatus;
 import com.fitslot.model.ClassCategory;
@@ -19,6 +20,19 @@ public interface BookingRepository extends JpaRepository<Booking, Long> {
       order by b.sessionDate, b.startTime, b.id
       """)
   List<Booking> listBookings(BookingStatus status, ClassCategory classType);
+
+  @Query("""
+      select new com.fitslot.dto.MonthlyRow(b.trainer.category,
+          sum(case when b.status = :checkedIn then 1 else 0 end),
+          sum(case when b.status = :cancelled then 1 else 0 end),
+          sum(b.price + b.rescheduleFee - b.refundAmount))
+      from Booking b
+      where b.sessionDate between :firstDay and :lastDay
+        and b.status in (:checkedIn, :cancelled)
+      group by b.trainer.category
+      """)
+  List<MonthlyRow> monthlyReport(LocalDate firstDay, LocalDate lastDay,
+      BookingStatus checkedIn, BookingStatus cancelled);
 
   @Lock(LockModeType.PESSIMISTIC_WRITE)
   @Query("select b from Booking b where b.id = :id")

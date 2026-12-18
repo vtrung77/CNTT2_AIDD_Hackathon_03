@@ -5,6 +5,7 @@ import com.fitslot.dto.RescheduleRequest;
 import com.fitslot.exception.ApiException;
 import com.fitslot.model.Booking;
 import com.fitslot.model.BookingStatus;
+import com.fitslot.model.CancelledBy;
 import com.fitslot.model.ClassCategory;
 import com.fitslot.model.RescheduleLog;
 import com.fitslot.model.Trainer;
@@ -14,6 +15,7 @@ import com.fitslot.repository.TrainerRepository;
 import java.time.LocalDate;
 import java.time.LocalTime;
 import java.time.format.DateTimeParseException;
+import java.time.temporal.ChronoUnit;
 import java.util.List;
 import java.util.Map;
 import org.springframework.beans.factory.annotation.Value;
@@ -121,6 +123,39 @@ public class BookingService {
     }
     booking.setStatus(BookingStatus.CHECKED_IN);
     return booking;
+  }
+
+  @Transactional
+  public Booking cancel(Long id, String cancelledBy) {
+    CancelledBy party;
+    try {
+      party = CancelledBy.valueOf(cancelledBy == null ? "" : cancelledBy);
+    } catch (IllegalArgumentException ex) {
+      throw new ApiException(HttpStatus.BAD_REQUEST, "cancelledBy must be MEMBER or GYM");
+    }
+    Booking booking = requireBooked(id);
+    LocalDate today = getToday();
+    int price = booking.getPrice();
+    if (party == CancelledBy.GYM) {
+      booking.setCancelFee(0);
+      booking.setRefundAmount(price + booking.getRescheduleFee());
+    } else {
+      long days = ChronoUnit.DAYS.between(today, booking.getSessionDate());
+      int fee = memberCancelFee(price, days);
+      booking.setCancelFee(fee);
+      booking.setRefundAmount(price - fee);
+    }
+    booking.setCancelledBy(party);
+    booking.setCancelledDate(today);
+    booking.setStatus(BookingStatus.CANCELLED);
+    return booking;
+  }
+
+  private int memberCancelFee(int price, long days) {
+    if (days < 0) return price;
+    if (days == 0) return roundedFee(price, 50);
+    if (days <= 2) return roundedFee(price, 30);
+    return 0;
   }
 
   @Transactional(readOnly = true)

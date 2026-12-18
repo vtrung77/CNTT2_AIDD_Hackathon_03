@@ -90,6 +90,84 @@ class BookingApiTest {
     }
   }
 
+  ResultActions cancel(long id, String party) throws Exception {
+    return http.perform(post("/api/bookings/{id}/cancel", id).contentType("application/json")
+        .content(party == null ? "{}" : "{\"cancelledBy\":\"" + party + "\"}"));
+  }
+
+  @ParameterizedTest
+  @CsvSource({"MEMBER,-1,195000,0", "MEMBER,0,98000,97000", "MEMBER,1,59000,136000",
+      "MEMBER,2,59000,136000", "MEMBER,3,0,195000", "GYM,-1,0,228000", "GYM,2,0,228000"})
+  void cancelsByNoticeAndParty(String party, int days, int fee, int refund) throws Exception {
+    Booking booking = book(coach, days, "11:00", BookingStatus.BOOKED);
+    booking.setRescheduleFee(33000);
+    bookings.save(booking);
+    cancel(booking.getId(), party).andExpect(status().isOk())
+        .andExpect(jsonPath("$.booking.status").value("CANCELLED"))
+        .andExpect(jsonPath("$.booking.cancelledBy").value(party))
+        .andExpect(jsonPath("$.booking.cancelledDate").value(TODAY.toString()))
+        .andExpect(jsonPath("$.booking.cancelFee").value(fee))
+        .andExpect(jsonPath("$.booking.refundAmount").value(refund))
+        .andExpect(jsonPath("$.booking.rescheduleFee").value(33000));
+    cancel(booking.getId(), party).andExpect(status().isConflict());
+    assertThat(bookings.findById(booking.getId()).orElseThrow().getRefundAmount()).isEqualTo(refund);
+  }
+
+  @Test
+  void roundsDownBelowHalfButKeepsTheExactPriceForNoShows() throws Exception {
+    Booking upcoming = book(coach, 0, "08:00", BookingStatus.BOOKED);
+    upcoming.setPrice(196998);
+    bookings.save(upcoming);
+    cancel(upcoming.getId(), "MEMBER").andExpect(status().isOk())
+        .andExpect(jsonPath("$.booking.cancelFee").value(98000))
+        .andExpect(jsonPath("$.booking.refundAmount").value(98998));
+    Booking missed = book(coach, -1, "08:00", BookingStatus.BOOKED);
+    missed.setPrice(196998);
+    bookings.save(missed);
+    cancel(missed.getId(), "MEMBER").andExpect(status().isOk())
+        .andExpect(jsonPath("$.booking.cancelFee").value(196998))
+        .andExpect(jsonPath("$.booking.refundAmount").value(0));
+  }
+
+  @Test
+  void rejectsInvalidCancellations() throws Exception {
+    Long id = book(coach, 0, "08:00", BookingStatus.BOOKED).getId();
+    for (String party : new String[]{null, "", "gym", "TRAINER"}) {
+      cancel(id, party).andExpect(status().isBadRequest()).andExpect(jsonPath("$.error").isString());
+    }
+    cancel(-1, "GYM").andExpect(status().isNotFound()).andExpect(jsonPath("$.error").isString());
+    cancel(book(coach, 0, "10:00", BookingStatus.CHECKED_IN).getId(), "MEMBER")
+        .andExpect(status().isConflict()).andExpect(jsonPath("$.error").isString());
+    assertThat(bookings.findById(id).orElseThrow().getStatus()).isEqualTo(BookingStatus.BOOKED);
+  }
+
+  @Test
+  void reportsBySessionMonthAcrossBoundariesAndFillsMissingTypes() throws Exception {
+    Booking first = book(coach, -28, "09:00", BookingStatus.CHECKED_IN);
+    first.setRescheduleFee(12000);
+    bookings.save(first);
+    book(coach, -29, "09:00", BookingStatus.CHECKED_IN);
+    book(coach, -2, "09:00", BookingStatus.BOOKED);
+    cancel(book(coach, 2, "09:00", BookingStatus.BOOKED).getId(), "MEMBER").andExpect(status().isOk());
+    cancel(book(coach, 3, "09:00", BookingStatus.BOOKED).getId(), "GYM").andExpect(status().isOk());
+    String url = "/api/reports/monthly";
+    http.perform(get(url).param("month", "2031-03")).andExpect(status().isOk())
+        .andExpect(jsonPath("$.report.length()").value(3))
+        .andExpect(jsonPath("$.report[0].classType").value("YOGA"))
+        .andExpect(jsonPath("$.report[0].checkedInCount").value(1))
+        .andExpect(jsonPath("$.report[0].cancelledCount").value(1))
+        .andExpect(jsonPath("$.report[0].revenue").value(266000))
+        .andExpect(jsonPath("$.report[1].classType").value("BOXING"))
+        .andExpect(jsonPath("$.report[1].revenue").value(0))
+        .andExpect(jsonPath("$.report[2].classType").value("FITNESS"))
+        .andExpect(jsonPath("$.report[2].cancelledCount").value(0));
+    http.perform(get(url)).andExpect(status().isBadRequest()).andExpect(jsonPath("$.error").isString());
+    for (String month : new String[]{"", "2031-3", "2031-00", "2031-13", "2031-12-01"}) {
+      http.perform(get(url).param("month", month)).andExpect(status().isBadRequest())
+          .andExpect(jsonPath("$.error").isString());
+    }
+  }
+
   ResultActions move(long id, String date, String time) throws Exception {
     return http.perform(post("/api/bookings/{id}/reschedule", id).contentType("application/json")
         .content("""

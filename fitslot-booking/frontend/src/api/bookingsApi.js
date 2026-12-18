@@ -30,6 +30,14 @@ export async function fetchBooking(id) {
   return parseResponse(await fetch(`/api/bookings/${id}`));
 }
 
+export async function fetchMonthlyReport(month) {
+  return parseResponse(await fetch(`/api/reports/monthly?month=${encodeURIComponent(month)}`));
+}
+
+export function cancelBooking(id, cancelledBy) {
+  return postBooking(`/${id}/cancel`, { cancelledBy });
+}
+
 export function rescheduleBooking(id, payload) {
   return postBooking(`/${id}/reschedule`, payload);
 }

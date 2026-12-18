@@ -8,7 +8,8 @@ export default defineConfig({
     proxy: {
       "/api": {
         target: "http://localhost:8080",
-        changeOrigin: true,
+        // Preserve the browser's host so Spring recognises same-origin POSTs.
+        changeOrigin: false,
       },
     },
   },
