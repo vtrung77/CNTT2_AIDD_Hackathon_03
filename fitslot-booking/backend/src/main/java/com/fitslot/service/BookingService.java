@@ -1,20 +1,25 @@
 package com.fitslot.service;
 
 import com.fitslot.dto.CreateBookingRequest;
+import com.fitslot.dto.RescheduleRequest;
 import com.fitslot.exception.ApiException;
 import com.fitslot.model.Booking;
 import com.fitslot.model.BookingStatus;
 import com.fitslot.model.ClassCategory;
+import com.fitslot.model.RescheduleLog;
 import com.fitslot.model.Trainer;
 import com.fitslot.repository.BookingRepository;
+import com.fitslot.repository.RescheduleLogRepository;
 import com.fitslot.repository.TrainerRepository;
 import java.time.LocalDate;
 import java.time.LocalTime;
 import java.time.format.DateTimeParseException;
 import java.util.List;
+import java.util.Map;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.http.HttpStatus;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Isolation;
 import org.springframework.transaction.annotation.Transactional;
 
 @Service
@@ -25,14 +30,17 @@ public class BookingService {
 
   private final BookingRepository bookingRepository;
   private final TrainerRepository trainerRepository;
+  private final RescheduleLogRepository logs;
   private final String configuredToday;
 
   public BookingService(
       BookingRepository bookingRepository,
       TrainerRepository trainerRepository,
+      RescheduleLogRepository logs,
       @Value("${fitslot.today}") String configuredToday) {
     this.bookingRepository = bookingRepository;
     this.trainerRepository = trainerRepository;
+    this.logs = logs;
     this.configuredToday = configuredToday;
   }
 
@@ -115,12 +123,66 @@ public class BookingService {
     return booking;
   }
 
-  private boolean trainerIsBusy(Trainer trainer, LocalDate date, LocalTime start) {
-    LocalTime end = start.plusMinutes(trainer.getSessionMinutes());
-    return bookingRepository.findByTrainerIdAndSessionDateAndStatusIn(trainer.getId(), date, ACTIVE_STATUSES).stream()
-        .anyMatch(other -> timesOverlap(start, end, other.getStartTime(), other.getEndTime()));
+  @Transactional(readOnly = true)
+  public Map<String, Object> detail(Long id) {
+    Booking booking = bookingRepository.findById(id)
+        .orElseThrow(() -> new ApiException(HttpStatus.NOT_FOUND, "Booking not found"));
+    return Map.of("booking", booking, "history", logs.findByBooking_IdOrderByIdAsc(id));
   }
 
+  static int roundedFee(int price, int percent) {
+    return Math.toIntExact(((price * (long) percent + 50_000L) / 100_000L) * 1_000L);
+  }
+
+  @Transactional(isolation = Isolation.READ_COMMITTED)
+  public Map<String, Object> reschedule(Long id, RescheduleRequest request) {
+    Booking booking = requireBooked(id);
+    LocalDate today = getToday();
+    if (!booking.getSessionDate().isAfter(today)) {
+      throw new ApiException(HttpStatus.CONFLICT, "Reschedule at least one day before the session");
+    }
+    if (booking.getRescheduleCount() >= 2) {
+      throw new ApiException(HttpStatus.CONFLICT, "Maximum of two reschedules reached");
+    }
+    LocalDate date = parseStrictDate(request.newDate(), "newDate");
+    if (!date.isAfter(today) || date.isAfter(booking.getSessionDate().plusDays(7))) {
+      throw new ApiException(HttpStatus.BAD_REQUEST, "Choose a future date within 7 days after the current session");
+    }
+    Trainer trainer = lockTrainer(booking.getTrainer().getId());
+    LocalTime time = parseStartTime(request.newStartTime(), "newStartTime", trainer.getSessionMinutes());
+    if (date.equals(booking.getSessionDate()) && time.equals(booking.getStartTime())) {
+      throw new ApiException(HttpStatus.BAD_REQUEST, "Choose a different date or time");
+    }
+    ensureAvailable(trainer, date, time, id);
+
+    int percent = time.getHour() < 12 ? 10 : time.getHour() < 17 ? 20 : 30;
+    int fee = roundedFee(booking.getPrice(), percent);
+    RescheduleLog log = new RescheduleLog(booking, date, time, fee, today);
+    booking.setSessionDate(date);
+    booking.setStartTime(time);
+    booking.setRescheduleCount(booking.getRescheduleCount() + 1);
+    booking.setRescheduleFee(booking.getRescheduleFee() + fee);
+    logs.save(log);
+    return Map.of("booking", booking, "fee", fee, "history", logs.findByBooking_IdOrderByIdAsc(id));
+  }
+
+  // Serialize slot allocation per trainer for both creation and rescheduling.
+  private Trainer lockTrainer(Long id) {
+    return trainerRepository.findForUpdate(id)
+        .orElseThrow(() -> new ApiException(HttpStatus.NOT_FOUND, "Trainer not found"));
+  }
+
+  private void ensureAvailable(Trainer trainer, LocalDate date, LocalTime start, Long excludedId) {
+    LocalTime end = start.plusMinutes(trainer.getSessionMinutes());
+    boolean busy = bookingRepository.findByTrainerIdAndSessionDateAndStatusIn(trainer.getId(), date, ACTIVE_STATUSES).stream()
+        .filter(other -> !other.getId().equals(excludedId))
+        .anyMatch(other -> timesOverlap(start, end, other.getStartTime(), other.getEndTime()));
+    if (busy) {
+      throw new ApiException(HttpStatus.CONFLICT, "The trainer already has a session at this time");
+    }
+  }
+
+  @Transactional(isolation = Isolation.READ_COMMITTED)
   public Booking createBooking(CreateBookingRequest request) {
     if (request == null || request.getMemberName() == null || request.getMemberName().isBlank()) {
       throw new ApiException(HttpStatus.BAD_REQUEST, "memberName is required");
@@ -128,16 +190,13 @@ public class BookingService {
     if (request.getTrainerId() == null) {
       throw new ApiException(HttpStatus.BAD_REQUEST, "trainerId is required");
     }
-    Trainer trainer = trainerRepository.findById(request.getTrainerId())
-        .orElseThrow(() -> new ApiException(HttpStatus.NOT_FOUND, "Trainer not found"));
+    Trainer trainer = lockTrainer(request.getTrainerId());
     LocalDate sessionDate = parseStrictDate(request.getSessionDate(), "sessionDate");
     if (sessionDate.isBefore(getToday())) {
       throw new ApiException(HttpStatus.BAD_REQUEST, "sessionDate cannot be in the past");
     }
     LocalTime startTime = parseStartTime(request.getStartTime(), "startTime", trainer.getSessionMinutes());
-    if (trainerIsBusy(trainer, sessionDate, startTime)) {
-      throw new ApiException(HttpStatus.CONFLICT, "The trainer already has a session at this time");
-    }
+    ensureAvailable(trainer, sessionDate, startTime, null);
 
     Booking booking = new Booking();
     booking.setTrainer(trainer);

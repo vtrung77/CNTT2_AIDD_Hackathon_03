@@ -1,6 +1,7 @@
 package com.fitslot;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.*;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.*;
 
@@ -9,15 +10,20 @@ import com.fitslot.model.BookingStatus;
 import com.fitslot.model.ClassCategory;
 import com.fitslot.model.Trainer;
 import com.fitslot.repository.BookingRepository;
+import com.fitslot.repository.RescheduleLogRepository;
 import com.fitslot.repository.TrainerRepository;
 import java.time.LocalDate;
 import java.time.LocalTime;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.autoconfigure.web.servlet.AutoConfigureMockMvc;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.test.web.servlet.MockMvc;
+import org.springframework.test.web.servlet.ResultActions;
+import org.springframework.jdbc.core.JdbcTemplate;
 
 @SpringBootTest(properties = {
     "spring.datasource.url=jdbc:h2:mem:booking;MODE=MySQL;DB_CLOSE_DELAY=-1",
@@ -30,10 +36,13 @@ class BookingApiTest {
   @Autowired MockMvc http;
   @Autowired BookingRepository bookings;
   @Autowired TrainerRepository trainers;
+  @Autowired RescheduleLogRepository logs;
+  @Autowired JdbcTemplate jdbc;
   Trainer coach;
 
   @BeforeEach
   void setup() {
+    logs.deleteAll();
     bookings.deleteAll();
     trainers.deleteAll();
     coach = trainer(ClassCategory.YOGA);
@@ -79,6 +88,88 @@ class BookingApiTest {
       http.perform(get("/api/bookings?" + query))
           .andExpect(status().isBadRequest()).andExpect(jsonPath("$.error").isString());
     }
+  }
+
+  ResultActions move(long id, String date, String time) throws Exception {
+    return http.perform(post("/api/bookings/{id}/reschedule", id).contentType("application/json")
+        .content("""
+            {"newDate":"%s","newStartTime":"%s"}
+            """.formatted(date, time)));
+  }
+
+  @Test
+  void recordsBothChangesIncludingOldValuesAndLimitsFurtherChanges() throws Exception {
+    Long id = book(coach, 1, "09:00", BookingStatus.BOOKED).getId();
+    String next = TODAY.plusDays(8).toString();
+    move(id, next, "11:30").andExpect(status().isOk()).andExpect(jsonPath("$.fee").value(20000))
+        .andExpect(jsonPath("$.history[0].oldStartTime").value("09:00"))
+        .andExpect(jsonPath("$.history[0].createdAt").value(TODAY.toString()));
+    move(id, next, "12:00").andExpect(status().isOk()).andExpect(jsonPath("$.fee").value(39000))
+        .andExpect(jsonPath("$.history[1].oldStartTime").value("11:30"))
+        .andExpect(jsonPath("$.history[1].newStartTime").value("12:00"));
+    move(id, next, "17:00").andExpect(status().isConflict());
+    http.perform(get("/api/bookings/{id}", id)).andExpect(status().isOk())
+        .andExpect(jsonPath("$.history.length()").value(2))
+        .andExpect(jsonPath("$.booking.rescheduleCount").value(2))
+        .andExpect(jsonPath("$.booking.rescheduleFee").value(59000));
+  }
+
+  @ParameterizedTest
+  @CsvSource({"06:00,20000", "16:30,39000", "17:00,59000", "20:30,59000"})
+  void acceptsBoundaryTimesAndChargesByNewStart(String time, int fee) throws Exception {
+    Long id = book(coach, 2, "09:00", BookingStatus.BOOKED).getId();
+    move(id, TODAY.plusDays(1).toString(), time).andExpect(status().isOk())
+        .andExpect(jsonPath("$.fee").value(fee));
+  }
+
+  @Test
+  void rejectsBadSlotsAndIneligibleBookingsWithoutLogging() throws Exception {
+    String tomorrow = TODAY.plusDays(1).toString();
+    Long id = book(coach, 1, "09:00", BookingStatus.BOOKED).getId();
+    for (String time : new String[]{"05:30", "09:00", "9:30", "09:15", "12:00:00", "21:00", "24:00"}) {
+      move(id, tomorrow, time).andExpect(status().isBadRequest()).andExpect(jsonPath("$.error").isString());
+    }
+    for (String date : new String[]{"2031-02-29", TODAY.toString(), TODAY.plusDays(9).toString()}) {
+      move(id, date, "08:00").andExpect(status().isBadRequest());
+    }
+    move(-1, tomorrow, "08:00").andExpect(status().isNotFound());
+    http.perform(get("/api/bookings/-1")).andExpect(status().isNotFound());
+    for (Booking b : new Booking[]{book(coach, 0, "10:00", BookingStatus.BOOKED),
+        book(coach, -1, "10:00", BookingStatus.BOOKED), book(coach, 1, "10:00", BookingStatus.CANCELLED),
+        book(coach, 2, "10:00", BookingStatus.CHECKED_IN)}) {
+      move(b.getId(), tomorrow, "12:00").andExpect(status().isConflict());
+    }
+    assertThat(logs.count()).isZero();
+  }
+
+  @Test
+  void excludesCancelledAndSelfButBlocksPartialOverlap() throws Exception {
+    Long id = book(coach, 1, "18:00", BookingStatus.BOOKED).getId();
+    String next = TODAY.plusDays(2).toString();
+    book(coach, 2, "13:00", BookingStatus.CHECKED_IN);
+    book(coach, 2, "16:00", BookingStatus.BOOKED);
+    book(coach, 2, "17:30", BookingStatus.CANCELLED);
+    move(id, next, "14:00").andExpect(status().isConflict());
+    move(id, next, "15:30").andExpect(status().isConflict());
+    move(id, next, "17:30").andExpect(status().isOk());
+    move(id, next, "18:00").andExpect(status().isOk());
+  }
+
+  @Test
+  void rollsBackBookingWhenHistoryInsertFails() {
+    Long id = book(coach, 1, "09:00", BookingStatus.BOOKED).getId();
+    jdbc.execute("alter table reschedule_logs add constraint reject_fee check (fee = 0)");
+    try {
+      assertThatThrownBy(() -> move(id, TODAY.plusDays(2).toString(), "11:30"))
+          .hasRootCauseInstanceOf(java.sql.SQLException.class);
+    } finally {
+      jdbc.execute("alter table reschedule_logs drop constraint reject_fee");
+    }
+    Booking original = bookings.findById(id).orElseThrow();
+    assertThat(original.getSessionDate()).isEqualTo(TODAY.plusDays(1));
+    assertThat(original.getRescheduleCount()).isZero();
+    assertThat(original.getRescheduleFee()).isZero();
+    assertThat(logs.count()).isZero();
   }
 
   @Test

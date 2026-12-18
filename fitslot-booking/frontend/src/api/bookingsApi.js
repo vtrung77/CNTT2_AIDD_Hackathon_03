@@ -26,9 +26,21 @@ export async function checkIn(id) {
   return parseResponse(await fetch(`/api/bookings/${id}/check-in`, { method: "POST" }));
 }
 
-export async function createBooking(payload) {
+export async function fetchBooking(id) {
+  return parseResponse(await fetch(`/api/bookings/${id}`));
+}
+
+export function rescheduleBooking(id, payload) {
+  return postBooking(`/${id}/reschedule`, payload);
+}
+
+export function createBooking(payload) {
+  return postBooking("", payload);
+}
+
+async function postBooking(path, payload) {
   return parseResponse(
-    await fetch("/api/bookings", {
+    await fetch(`/api/bookings${path}`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(payload),

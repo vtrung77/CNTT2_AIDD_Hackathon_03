@@ -1,10 +1,57 @@
 import { useEffect, useRef, useState } from "react";
-import { checkIn, createBooking, fetchBookings, fetchHealth, fetchTrainers } from "./api/bookingsApi";
+import {
+  checkIn, createBooking, fetchBooking, fetchBookings, fetchHealth, fetchTrainers, rescheduleBooking
+} from "./api/bookingsApi";
 
 const STATUS_LABELS = { BOOKED: "Đã đặt", CHECKED_IN: "Đã đến tập", CANCELLED: "Đã huỷ" };
 const CATEGORY_LABELS = { YOGA: "Yoga", BOXING: "Boxing", FITNESS: "Thể hình" };
 const money = (value) => `${value.toLocaleString("vi-VN")} ₫`;
 const dateLabel = (date) => date.split("-").reverse().join("/");
+
+function addDays(date, days) {
+  const value = new Date(date);
+  value.setUTCDate(value.getUTCDate() + days);
+  return value.toISOString().slice(0, 10);
+}
+
+function BookingSummary({ booking }) {
+  return (
+    <div className="summary">
+      <strong>{booking.memberName}</strong> · {booking.trainer.name}
+      <p>{dateLabel(booking.sessionDate)} · {booking.startTime} – {booking.endTime}</p>
+      <small>Giá {money(booking.price)} · Đã đổi {booking.rescheduleCount}/2 lần · Phí {money(booking.rescheduleFee)}</small>
+    </div>
+  );
+}
+
+function BookingHistory({ id }) {
+  const [detail, setDetail] = useState(null);
+  const [error, setError] = useState("");
+  useEffect(() => {
+    let current = true;
+    fetchBooking(id).then((data) => {
+      if (current) setDetail(data);
+    }).catch((err) => {
+      if (current) setError(err.message);
+    });
+    return () => { current = false; };
+  }, [id]);
+
+  if (error) return <div role="alert" className="banner err">{error}</div>;
+  if (!detail) return <p className="empty">Đang tải…</p>;
+  return (
+    <>
+      <BookingSummary booking={detail.booking} />
+      {!detail.history.length && <p>Chưa có bản ghi đổi lịch.</p>}
+      {detail.history.map((entry) => (
+        <div className="history" key={entry.id}>
+          <div className="row"><strong>Ngày đổi {dateLabel(entry.createdAt)}</strong>{money(entry.fee)}</div>
+          <small>{dateLabel(entry.oldDate)} {entry.oldStartTime} → {dateLabel(entry.newDate)} {entry.newStartTime}</small>
+        </div>
+      ))}
+    </>
+  );
+}
 
 function Modal({ title, onClose, children }) {
   const ref = useRef(null);
@@ -15,7 +62,7 @@ function Modal({ title, onClose, children }) {
   }, []);
 
   return (
-    <dialog ref={ref} onCancel={onClose} aria-labelledby="modal-title">
+    <dialog ref={ref} onCancel={(event) => { event.preventDefault(); onClose(); }} aria-labelledby="modal-title">
       <div className="row">
         <h2 id="modal-title">{title}</h2>
         <button type="button" className="close" aria-label="Đóng" onClick={onClose}>×</button>
@@ -84,6 +131,13 @@ export default function App() {
       ({ booking }) => `Đã đặt buổi #${booking.id}`);
   }
 
+  function handleReschedule(event) {
+    event.preventDefault();
+    const data = Object.fromEntries(new FormData(event.currentTarget));
+    submit(() => rescheduleBooking(modal.booking.id, data),
+      ({ booking, fee }) => `Đã đổi buổi #${booking.id} · Phí lần này ${money(fee)} · Tổng phí ${money(booking.rescheduleFee)}`);
+  }
+
   function filterSelect(name, label, options) {
     return (
       <select aria-label={label} value={filters[name]} onChange={(event) => {
@@ -135,6 +189,9 @@ export default function App() {
                       {booking.status === "BOOKED" && booking.sessionDate === today &&
                         <button disabled={busy} onClick={() => submit(() => checkIn(booking.id),
                           () => `Đã check-in buổi #${booking.id}`)}>Check-in</button>}
+                      {booking.status === "BOOKED" && today && booking.sessionDate > today && booking.rescheduleCount < 2 &&
+                        <button disabled={busy} onClick={() => openModal("move", booking)}>Đổi lịch</button>}
+                      <button className="secondary" disabled={busy} onClick={() => openModal("history", booking)}>Lịch sử</button>
                     </div></td>
                   </tr>
                 ))}
@@ -144,6 +201,26 @@ export default function App() {
           {!bookings?.length && <p className="empty">{bookings ? "Không có buổi tập phù hợp." : "Đang tải…"}</p>}
         </section>
       </main>
+      {modal?.type === "history" &&
+        <Modal title={`Lịch sử đổi lịch #${modal.booking.id}`} onClose={() => setModal(null)}>
+          <BookingHistory id={modal.booking.id} />
+        </Modal>}
+      {modal?.type === "move" &&
+        <Modal title={`Đổi lịch #${modal.booking.id}`} onClose={() => !busy && setModal(null)}>
+          <BookingSummary booking={modal.booking} />
+          <form onSubmit={handleReschedule}>
+            <div className="fields">
+              <label>Ngày mới<input type="date" name="newDate" defaultValue={modal.booking.sessionDate}
+                min={addDays(today, 1)} max={addDays(modal.booking.sessionDate, 7)} required /></label>
+              <label>Giờ mới<input type="time" name="newStartTime" defaultValue={modal.booking.startTime}
+                min="06:00" step="1800" required /></label>
+            </div>
+            <small>Buổi tập kéo dài {modal.booking.trainer.sessionMinutes} phút và phải kết thúc trước hoặc đúng 22:00.
+              Phí đổi theo giờ mới là 10% trước 12:00, 20% từ 12:00 đến trước 17:00 và 30% từ 17:00.</small>
+            {formError && <div role="alert" className="banner err">{formError}</div>}
+            <button disabled={busy}>Xác nhận đổi lịch</button>
+          </form>
+        </Modal>}
       {modal?.type === "create" &&
         <Modal title="Đặt buổi tập" onClose={() => !busy && setModal(null)}>
           <form onSubmit={handleCreate}>
