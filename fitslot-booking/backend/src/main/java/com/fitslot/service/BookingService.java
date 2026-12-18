@@ -4,6 +4,7 @@ import com.fitslot.dto.CreateBookingRequest;
 import com.fitslot.exception.ApiException;
 import com.fitslot.model.Booking;
 import com.fitslot.model.BookingStatus;
+import com.fitslot.model.ClassCategory;
 import com.fitslot.model.Trainer;
 import com.fitslot.repository.BookingRepository;
 import com.fitslot.repository.TrainerRepository;
@@ -14,6 +15,7 @@ import java.util.List;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.http.HttpStatus;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Transactional;
 
 @Service
 public class BookingService {
@@ -28,7 +30,7 @@ public class BookingService {
   public BookingService(
       BookingRepository bookingRepository,
       TrainerRepository trainerRepository,
-      @Value("${fitslot.today:2026-12-22}") String configuredToday) {
+      @Value("${fitslot.today}") String configuredToday) {
     this.bookingRepository = bookingRepository;
     this.trainerRepository = trainerRepository;
     this.configuredToday = configuredToday;
@@ -79,22 +81,38 @@ public class BookingService {
   }
 
   /** Sessions are listed by session date, then start time (earliest first), then id. */
-  public List<Booking> listBookings(String statusFilter) {
-    BookingStatus status = null;
-    if (statusFilter != null && !statusFilter.isEmpty()) {
-      try {
-        status = BookingStatus.valueOf(statusFilter);
-      } catch (IllegalArgumentException ex) {
-        throw new ApiException(HttpStatus.BAD_REQUEST, "Invalid status filter");
-      }
-    }
+  public List<Booking> listBookings(String status, String classType) {
+    return bookingRepository.listBookings(
+        parseFilter(BookingStatus.class, status, "status"),
+        parseFilter(ClassCategory.class, classType, "classType"));
+  }
 
-    List<Booking> bookings = bookingRepository.findAllByOrderByStartTimeAscSessionDateAsc();
-    if (status != null) {
-      final BookingStatus targetStatus = status;
-      bookings = bookings.stream().filter(b -> b.getStatus() == targetStatus).toList();
+  private <E extends Enum<E>> E parseFilter(Class<E> type, String value, String name) {
+    if (value == null || value.isEmpty()) return null;
+    try {
+      return Enum.valueOf(type, value);
+    } catch (IllegalArgumentException ex) {
+      throw new ApiException(HttpStatus.BAD_REQUEST, "Invalid " + name + " filter");
     }
-    return bookings;
+  }
+
+  private Booking requireBooked(Long id) {
+    Booking booking = bookingRepository.findForUpdate(id)
+        .orElseThrow(() -> new ApiException(HttpStatus.NOT_FOUND, "Booking not found"));
+    if (booking.getStatus() != BookingStatus.BOOKED) {
+      throw new ApiException(HttpStatus.CONFLICT, "Only BOOKED sessions can be updated");
+    }
+    return booking;
+  }
+
+  @Transactional
+  public Booking checkIn(Long id) {
+    Booking booking = requireBooked(id);
+    if (!booking.getSessionDate().equals(getToday())) {
+      throw new ApiException(HttpStatus.CONFLICT, "Check-in is only allowed on the session date");
+    }
+    booking.setStatus(BookingStatus.CHECKED_IN);
+    return booking;
   }
 
   private boolean trainerIsBusy(Trainer trainer, LocalDate date, LocalTime start) {
